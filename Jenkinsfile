@@ -37,18 +37,18 @@ pipeline {
                 '''
             }
         }
-    }
 
-         stage('Run Selenium Tests') {
+        stage('Run Selenium Tests') {
             steps {
                 sh '''
                     set -eu
-                    export MINIKUBE_HOME=/home/ubuntu
                     export APP_URL=$(minikube service devnov-frontend --url)
                     python3 tests/test_app.py
                 '''
             }
         }
+    }
+
     post {
         always {
             cleanWs()
