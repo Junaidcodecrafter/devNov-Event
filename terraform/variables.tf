@@ -11,7 +11,7 @@ variable "aws_region" {
 variable "instance_type" {
   description = "EC2 size. t3.medium (2 CPU, 4 GB RAM) is the minimum for Jenkins + Minikube together."
   type        = string
-  default     = "t3.medium"
+  default     = "t3.micro"
 }
 
 variable "dockerhub_username" {
