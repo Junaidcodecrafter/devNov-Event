@@ -1,0 +1,219 @@
+# DevNov — Ansible: configure the EC2 for Jenkins + Minikube
+# In simple words: this file is a checklist Ansible runs on the EC2.
+# It installs everything, adds swap (because t3.micro only has 1 GB RAM),
+# installs Jenkins, Docker, kubectl and Minikube, and starts Minikube.
+# Run it from your PC in WSL — never by hand on the EC2.
+---
+- name: Configure DevNov EC2 (Jenkins + Docker + Minikube)
+  hosts: devnov
+  become: true
+
+  vars:
+    # Low-memory settings for t3.micro (1 GB RAM). Do not raise these
+    # unless you move to a bigger instance (t3.medium = 4 GB).
+    minikube_memory_mb: 700
+    minikube_cpus: 2
+    jenkins_java_opts: "-Xms256m -Xmx512m"
+    kubectl_version: "v1.29.0"
+    minikube_version: "v1.33.1"
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - curl
+          - git
+          - unzip
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - conntrack
+          - socat
+          - python3
+          - python3-pip
+          - openjdk-17-jre-headless
+          - fontconfig
+          - apt-transport-https
+        state: present
+
+    # --- Swap: t3.micro has only 1 GB RAM, Jenkins + Minikube need more ---
+    - name: Check if swapfile exists
+      ansible.builtin.stat:
+        path: /swapfile
+      register: swapfile_stat
+
+    - name: Create 2 GB swap file
+      ansible.builtin.command: fallocate -l 2G /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Secure the swap file
+      ansible.builtin.file:
+        path: /swapfile
+        mode: "0600"
+
+    - name: Make the swap file usable
+      ansible.builtin.command: mkswap /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Turn swap on now
+      ansible.builtin.command: swapon /swapfile
+      when: not swapfile_stat.stat.exists
+
+    - name: Keep swap after reboot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+
+    # --- Docker ---
+    - name: Install Docker
+      ansible.builtin.apt:
+        name:
+          - docker.io
+        state: present
+
+    - name: Start and enable Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Let ubuntu and jenkins use Docker without sudo
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: docker
+        append: true
+      loop:
+        - ubuntu
+        - jenkins
+      # jenkins user is created by the Jenkins install below;
+      # if this runs before Jenkins exists, the next run fixes it.
+      ignore_errors: true
+
+    # --- kubectl ---
+    - name: Download kubectl
+      ansible.builtin.get_url:
+        url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: "0755"
+
+    # --- Minikube ---
+    - name: Download Minikube
+      ansible.builtin.get_url:
+        url: "https://storage.googleapis.com/minikube/releases/{{ minikube_version }}/minikube-linux-amd64"
+        dest: /usr/local/bin/minikube
+        mode: "0755"
+
+    # --- Jenkins ---
+    - name: Add Jenkins apt key
+      ansible.builtin.get_url:
+        url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
+        dest: /usr/share/keyrings/jenkins-keyring.asc
+        mode: "0644"
+
+    - name: Add Jenkins apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/"
+        state: present
+        filename: jenkins
+
+    - name: Install Jenkins
+      ansible.builtin.apt:
+        name: jenkins
+        state: present
+        update_cache: true
+
+    - name: Limit Jenkins memory for t3.micro
+      ansible.builtin.lineinfile:
+        path: /etc/default/jenkins
+        regexp: "^JAVA_OPTS="
+        line: 'JAVA_OPTS="{{ jenkins_java_opts }}"'
+        state: present
+      notify: Restart Jenkins
+
+    - name: Start and enable Jenkins
+      ansible.builtin.service:
+        name: jenkins
+        state: started
+        enabled: true
+
+    - name: Add jenkins user to docker group (now that Jenkins exists)
+      ansible.builtin.user:
+        name: jenkins
+        groups: docker
+        append: true
+      notify: Restart Jenkins
+
+    # --- Chrome + Selenium (for the Selenium tests Jenkins will run) ---
+    - name: Download Google Chrome
+      ansible.builtin.get_url:
+        url: https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+        dest: /tmp/google-chrome.deb
+        mode: "0644"
+
+    - name: Install Google Chrome
+      ansible.builtin.apt:
+        deb: /tmp/google-chrome.deb
+        state: present
+
+    - name: Install Python Selenium library
+      ansible.builtin.pip:
+        name: selenium
+        executable: pip3
+
+    # --- DevNov code on the EC2 ---
+    - name: Clone DevNov repo on the EC2
+      ansible.builtin.git:
+        repo: https://github.com/Junaidcodecrafter/devNov-Event.git
+        dest: /home/ubuntu/devNov-Event
+        version: main
+        update: true
+      become: false
+
+    # --- Minikube: install is done above, now start it (low memory) ---
+    # This is the slow step (a few minutes). It runs as ubuntu, using
+    # the docker group, so Docker works without sudo.
+    - name: Start Minikube with Docker driver (low memory for t3.micro)
+      ansible.builtin.shell: |
+        sg docker -c "minikube start --driver=docker --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }} --disk-size=10g --force"
+      args:
+        executable: /bin/bash
+      become: false
+      environment:
+        HOME: /home/ubuntu
+      register: minikube_start
+      changed_when: "'Done! kubectl is now configured' in minikube_start.stdout or 'Done!' in minikube_start.stdout"
+      failed_when: minikube_start.rc != 0 and 'already exists' not in minikube_start.stdout and 'already exists' not in minikube_start.stderr
+
+    # --- Checks: prove everything is up ---
+    - name: Check Jenkins is listening on 8080
+      ansible.builtin.wait_for:
+        port: 8080
+        delay: 5
+        timeout: 120
+
+    - name: Show versions (for your report / screenshots)
+      ansible.builtin.shell: |
+        echo "--- docker ---"; docker --version
+        echo "--- kubectl ---"; kubectl version --client
+        echo "--- minikube ---"; minikube version
+        echo "--- minikube status ---"; minikube status || true
+        echo "--- memory ---"; free -h
+        echo "--- jenkins ---"; systemctl is-active jenkins
+      register: versions
+      changed_when: false
+
+    - name: Print the version check
+      ansible.builtin.debug:
+        var: versions.stdout_lines
+
+  handlers:
+    - name: Restart Jenkins
+      ansible.builtin.service:
+        name: jenkins
+        state: restarted
