@@ -110,15 +110,27 @@
         mode: "0755"
 
     # --- Jenkins ---
-    - name: Add Jenkins apt key
+    # Fix 2026-12-11: the plain .asc key file was not recognised by apt
+    # (NO_PUBKEY 7198F4B714ABFC68). The key must be dearmored to .gpg first.
+    - name: Remove old Jenkins key file if it exists
+      ansible.builtin.file:
+        path: /usr/share/keyrings/jenkins-keyring.asc
+        state: absent
+
+    - name: Download Jenkins apt key
       ansible.builtin.get_url:
         url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
-        dest: /usr/share/keyrings/jenkins-keyring.asc
+        dest: /tmp/jenkins.io-2023.key
         mode: "0644"
+
+    - name: Dearmor Jenkins apt key
+      ansible.builtin.shell: gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2023.key
+      args:
+        creates: /usr/share/keyrings/jenkins-keyring.gpg
 
     - name: Add Jenkins apt repository
       ansible.builtin.apt_repository:
-        repo: "deb [signed-by=/usr/share/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/"
+        repo: "deb [signed-by=/usr/share/keyrings/jenkins-keyring.gpg] https://pkg.jenkins.io/debian-stable binary/"
         state: present
         filename: jenkins
 
