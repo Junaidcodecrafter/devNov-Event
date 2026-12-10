@@ -36,7 +36,7 @@
           - socat
           - python3
           - python3-pip
-          - openjdk-17-jre-headless
+          - openjdk-21-jre-headless
           - fontconfig
           - apt-transport-https
         state: present
@@ -110,23 +110,27 @@
         mode: "0755"
 
     # --- Jenkins ---
-    # Fix 2026-12-11: the plain .asc key file was not recognised by apt
-    # (NO_PUBKEY 7198F4B714ABFC68). The key must be dearmored to .gpg first.
-    - name: Remove old Jenkins key file if it exists
+    # Fix 2026-12-11 (v2): Jenkins rotated its Linux signing key in
+    # Dec 2025. jenkins.io-2023.key still downloads but no longer
+    # matches the repo signature — that is the NO_PUBKEY
+    # 7198F4B714ABFC68 error. The current key is jenkins.io-2026.key.
+    # Also: new Jenkins needs Java 21 or 25, not Java 17.
+    - name: Remove old Jenkins key files if they exist
       ansible.builtin.file:
-        path: /usr/share/keyrings/jenkins-keyring.asc
+        path: "{{ item }}"
         state: absent
+      loop:
+        - /usr/share/keyrings/jenkins-keyring.asc
+        - /usr/share/keyrings/jenkins-keyring.gpg
 
-    - name: Download Jenkins apt key
+    - name: Download Jenkins 2026 apt key
       ansible.builtin.get_url:
-        url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
-        dest: /tmp/jenkins.io-2023.key
+        url: https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+        dest: /tmp/jenkins.io-2026.key
         mode: "0644"
 
-    - name: Dearmor Jenkins apt key
-      ansible.builtin.shell: gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2023.key
-      args:
-        creates: /usr/share/keyrings/jenkins-keyring.gpg
+    - name: Dearmor Jenkins 2026 apt key
+      ansible.builtin.shell: gpg --dearmor -o /usr/share/keyrings/jenkins-keyring.gpg /tmp/jenkins.io-2026.key
 
     - name: Add Jenkins apt repository
       ansible.builtin.apt_repository:
@@ -139,6 +143,9 @@
         name: jenkins
         state: present
         update_cache: true
+
+    - name: Make Java 21 the default Java (new Jenkins refuses Java 17)
+      ansible.builtin.shell: update-alternatives --set java /usr/lib/jvm/java-21-openjdk-amd64/bin/java
 
     - name: Limit Jenkins memory for t3.micro
       ansible.builtin.lineinfile:
