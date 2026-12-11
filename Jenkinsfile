@@ -27,9 +27,14 @@ pipeline {
                     set -eu
                     # Filesystem scan: app dependencies + Dockerfiles.
                     # No Docker needed, so it works with Minikube images.
-                    trivy fs --severity HIGH,CRITICAL --exit-code 0 ./server ./client
+                    # NOTE: trivy takes ONE target path per run, so scan
+                    # each folder separately (two paths = "multiple
+                    # targets cannot be specified" and the stage fails).
+                    trivy fs --severity HIGH,CRITICAL --exit-code 0 ./server
+                    trivy fs --severity HIGH,CRITICAL --exit-code 0 ./client
                     # Misconfig scan: Terraform + Kubernetes manifests.
-                    trivy config --severity HIGH,CRITICAL --exit-code 0 ./terraform ./kubernetes
+                    trivy config --severity HIGH,CRITICAL --exit-code 0 ./terraform
+                    trivy config --severity HIGH,CRITICAL --exit-code 0 ./kubernetes
                 '''
             }
         }
