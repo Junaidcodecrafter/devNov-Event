@@ -41,10 +41,14 @@ pipeline {
                     set -eu
                     export KUBECONFIG=/var/lib/jenkins/.kube/config
                     # minikube service --url fails when run as the jenkins
-                    # user (its kubeconfig/context lives under /home/ubuntu),
-                    # so fall back to the published NodePort URL, which is
-                    # the real app URL anyway: http://16.171.151.57:30080
-                    APP_URL=$(minikube service devnov-frontend --url 2>/dev/null || echo "http://16.171.151.57:30080")
+                    # user (its kubeconfig/context lives under /home/ubuntu).
+                    # With the Docker driver, the NodePort is NOT published
+                    # on the EC2 public IP (16.171.151.57:30080 refuses),
+                    # it lives on the Minikube IP: http://192.168.49.2:30080
+                    # Use minikube ip so Selenium, running on the EC2, can
+                    # reach it. For a PC browser, use kubectl port-forward
+                    # (see notes) to expose it on 16.171.151.57:30080.
+                    APP_URL=$(minikube service devnov-frontend --url 2>/dev/null || echo "http://$(minikube ip):30080")
                     echo "Testing $APP_URL"
                     export APP_URL
                     curl -s -o /dev/null -w "HTTP %{http_code} for $APP_URL\\n" "$APP_URL"
