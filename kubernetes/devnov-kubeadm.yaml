@@ -1,0 +1,123 @@
+# DevNov app — Kubernetes manifests for the kubeadm master-worker cluster.
+# In simple words: this file REPLACES kubernetes/devnov.yaml in the repo.
+# The old file used imagePullPolicy: Never and Minikube-local images,
+# which cannot work on a real cluster — there is no Minikube any more.
+# The worker node pulls the images from Docker Hub now
+# (junaidmehmood1/devnov-api and junaidmehmood1/devnov-frontend), so
+# the images below use imagePullPolicy: IfNotPresent.
+# Copy this file over kubernetes/devnov.yaml in the repo before pushing.
+# Everything else is kept the same as the old file on purpose: same
+# Secret, same 1Gi PVC, same 1-replica deployments, same ports
+# (API :4000, frontend NodePort 30080), same app= labels — so the
+# Jenkinsfile kubectl wait lines (-l app=devnov-api / devnov-frontend)
+# still match. Nothing extra was added (no probes, no extra containers)
+# because it has not been verified live yet.
+---
+# JWT secret for the API. The value below is a PLACEHOLDER, not a real
+# secret — copy the real secret value from the repo's
+# kubernetes/devnov.yaml — do not commit a real secret here.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: devnov-jwt
+type: Opaque
+stringData:
+  JWT_SECRET: "devnov-secret-key-12345"
+---
+# SQLite data disk for the API (1 Gi). The database file lives on it,
+# so events and users survive a pod restart.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: devnov-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devnov-api
+  labels:
+    app: devnov-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devnov-api
+  template:
+    metadata:
+      labels:
+        app: devnov-api
+    spec:
+      containers:
+        - name: devnov-api
+          image: junaidmehmood1/devnov-api:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4000
+          env:
+            - name: SQLITE_PATH
+              value: /data/devnov.db
+          volumeMounts:
+            - name: devnov-data
+              mountPath: /data
+      volumes:
+        - name: devnov-data
+          persistentVolumeClaim:
+            claimName: devnov-data
+---
+# The API is only reachable inside the cluster (the frontend's nginx
+# proxies /api to it). No NodePort here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: devnov-api
+spec:
+  type: ClusterIP
+  selector:
+    app: devnov-api
+  ports:
+    - port: 4000
+      targetPort: 4000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devnov-frontend
+  labels:
+    app: devnov-frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devnov-frontend
+  template:
+    metadata:
+      labels:
+        app: devnov-frontend
+    spec:
+      containers:
+        - name: devnov-frontend
+          image: junaidmehmood1/devnov-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+---
+# The frontend is reachable from outside the cluster on the worker
+# node's public IP at :30080 — no port-forward needed with kubeadm.
+apiVersion: v1
+kind: Service
+metadata:
+  name: devnov-frontend
+spec:
+  type: NodePort
+  selector:
+    app: devnov-frontend
+  ports:
+    - port: 80
+      targetPort: 80
+      nodePort: 30080
