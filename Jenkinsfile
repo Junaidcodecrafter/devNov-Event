@@ -39,6 +39,21 @@ pipeline {
             }
         }
 
+        stage('SonarCloud Scan') {
+            steps {
+                // Token is a Jenkins "Secret text" credential with
+                // ID sonarcloud-token - never put it in the repo.
+                // sonar-scanner reads sonar-project.properties at
+                // the repo root for project key + organization.
+                withCredentials([string(credentialsId: 'sonarcloud-token', variable: 'SONAR_TOKEN')]) {
+                    sh '''
+                        set -eu
+                        sonar-scanner -Dsonar.token=$SONAR_TOKEN
+                    '''
+                }
+            }
+        }
+
         stage('Deploy to Kubernetes') {
             steps {
                 sh '''
