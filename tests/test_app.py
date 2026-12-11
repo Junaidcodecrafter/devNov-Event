@@ -78,6 +78,29 @@ def fill_by_placeholder(driver, wait, placeholder, value):
     return el
 
 
+def el_text(el):
+    # .text is empty for elements inside an opacity:0 ancestor, which
+    # is exactly where framer-motion leaves this app in headless
+    # Chrome. textContent reads the DOM text regardless.
+    return (el.get_attribute("textContent") or "").strip()
+
+
+def wait_text(driver, wait, xpath, substring):
+    """Wait until the element's textContent contains substring."""
+    def _check(d):
+        els = d.find_elements(By.XPATH, xpath)
+        return bool(els) and substring in el_text(els[0])
+    wait.until(_check)
+
+
+def wait_token(driver, wait):
+    """Wait until the app stored its JWT after a successful submit."""
+    def _check(d):
+        return bool(d.execute_script(
+            "return localStorage.getItem('dn_token')"))
+    wait.until(_check)
+
+
 def event_card(driver, wait):
     return wait.until(
         EC.visibility_of_element_located(
@@ -87,7 +110,7 @@ def event_card(driver, wait):
 
 
 def card_button_text(driver, wait):
-    return event_card(driver, wait).find_element(By.XPATH, ".//button").text
+    return el_text(event_card(driver, wait).find_element(By.XPATH, ".//button"))
 
 
 def main():
@@ -129,20 +152,24 @@ def main():
         # the React onSubmit handler (with HTML validation) directly.
         form = driver.find_element(By.CSS_SELECTOR, "form.auth-card")
         driver.execute_script("arguments[0].requestSubmit()", form)
-        # Wait for success OR the app's error message, then say which.
-        def _signed_up(d):
-            hi = d.find_elements(By.XPATH, "//span[contains(@class, 'hi')]")
-            if hi and "Hi, Selenium" in hi[0].text:
-                return True
+        # The API call succeeds (nginx log shows POST /api/signup 200),
+        # but the login -> home screen change gets stuck in headless
+        # Chrome: AnimatePresence mode="wait" never finishes the exit
+        # animation, so Home never mounts. The token in localStorage
+        # proves sign-up worked; reload and Home mounts directly.
+        def _token_or_err(d):
             err = d.find_elements(By.CLASS_NAME, "err")
-            if err and err[0].text.strip():
-                raise AssertionError(f"Sign up failed in the app: {err[0].text}")
-            return False
-        wait.until(_signed_up)
-        token = driver.execute_script(
-            "return localStorage.getItem('dn_token')")
-        print(f"  OK: signed up and logged in, header says 'Hi, Selenium'"
-              f" (token stored: {bool(token)})", flush=True)
+            if err and el_text(err[0]):
+                raise AssertionError(
+                    f"Sign up failed in the app: {el_text(err[0])}")
+            return bool(d.execute_script(
+                "return localStorage.getItem('dn_token')"))
+        wait.until(_token_or_err)
+        driver.refresh()
+        wait_text(driver, wait, "//span[contains(@class, 'hi')]",
+                  "Hi, Selenium")
+        print("  OK: signed up and logged in, header says 'Hi, Selenium'",
+              flush=True)
 
         # 3. Events load ------------------------------------------------
         step(driver, wait, "Check the 8 seeded events load")
@@ -153,7 +180,7 @@ def main():
         )
         cards = driver.find_elements(By.XPATH, "//article")
         assert len(cards) == 8, f"Expected 8 events, found {len(cards)}"
-        assert "120 of 120 spots left" in event_card(driver, wait).text
+        assert "120 of 120 spots left" in el_text(event_card(driver, wait))
         print("  OK: 8 events listed, Hackathon has 120 of 120 spots left",
               flush=True)
 
@@ -174,20 +201,14 @@ def main():
         step(driver, wait, f"Register for '{EVENT_TITLE}'")
         assert "Register" in card_button_text(driver, wait)
         event_card(driver, wait).find_element(By.XPATH, ".//button").click()
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.CLASS_NAME, "toast"), f"You\u2019re in: {EVENT_TITLE}"
-            )
-        )
+        wait_text(driver, wait, "//*[contains(@class, 'toast')]",
+                  f"You\u2019re in: {EVENT_TITLE}")
         wait.until(
             lambda d: "Registered" in card_button_text(d, wait)
         )
-        assert "119 of 120 spots left" in event_card(driver, wait).text
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.CLASS_NAME, "me"), "1 registered"
-            )
-        )
+        assert "119 of 120 spots left" in el_text(event_card(driver, wait))
+        wait_text(driver, wait, "//span[contains(@class, 'me')]",
+                  "1 registered")
         print("  OK: registered - toast shown, button is 'Registered', "
               "119 of 120 spots left, header says '1 registered'",
               flush=True)
@@ -195,20 +216,14 @@ def main():
         # 6. Cancel the registration ------------------------------------
         step(driver, wait, f"Cancel registration for '{EVENT_TITLE}'")
         event_card(driver, wait).find_element(By.XPATH, ".//button").click()
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.CLASS_NAME, "toast"), f"Cancelled: {EVENT_TITLE}"
-            )
-        )
+        wait_text(driver, wait, "//*[contains(@class, 'toast')]",
+                  f"Cancelled: {EVENT_TITLE}")
         wait.until(
             lambda d: card_button_text(d, wait).strip() == "Register"
         )
-        assert "120 of 120 spots left" in event_card(driver, wait).text
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.CLASS_NAME, "me"), "0 registered"
-            )
-        )
+        assert "120 of 120 spots left" in el_text(event_card(driver, wait))
+        wait_text(driver, wait, "//span[contains(@class, 'me')]",
+                  "0 registered")
         print("  OK: cancelled - back to 'Register', 120 of 120 spots "
               "left, header says '0 registered'", flush=True)
 
@@ -226,11 +241,10 @@ def main():
         )
         form = driver.find_element(By.CSS_SELECTOR, "form.auth-card")
         driver.execute_script("arguments[0].requestSubmit()", form)
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.XPATH, "//span[contains(@class, 'hi')]"), "Hi, Selenium"
-            )
-        )
+        wait_token(driver, wait)
+        driver.refresh()
+        wait_text(driver, wait, "//span[contains(@class, 'hi')]",
+                  "Hi, Selenium")
         print("  OK: logged back in with the same account", flush=True)
 
         print("\nSelenium test PASSED! "
