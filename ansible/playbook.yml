@@ -1,21 +1,36 @@
-# DevNov — Ansible: configure the EC2 for Jenkins + Minikube
-# In simple words: this file is a checklist Ansible runs on the EC2.
-# It installs everything, adds swap (because t3.micro only has 1 GB RAM),
-# installs Jenkins, Docker, kubectl and Minikube, and starts Minikube.
-# Run it from your PC in WSL — never by hand on the EC2.
+# DevNov — Ansible: build the real two-node Kubernetes cluster (kubeadm)
+# In simple words: this file is a checklist Ansible runs on TWO EC2s,
+# the master and the worker. There is NO Minikube any more — this builds
+# a real Kubernetes cluster with kubeadm: the master runs the control
+# plane (the API server, scheduler and etcd — the "boss" of the cluster)
+# plus Jenkins and the monitoring stack, and the worker runs only
+# kubelet/containerd and the app pods.
+# Run order inside this file (top to bottom):
+#   1. Prepare all Kubernetes nodes — swap off, kernel modules, sysctl,
+#      containerd, kubeadm/kubelet/kubectl 1.29.0 and Docker, on BOTH nodes.
+#   2. Init the control plane — kubeadm init + Flannel network, on the master.
+#   3. Join the worker — the worker joins the cluster with a token.
+#   4. Master-only tools — Jenkins, Chrome/Selenium, Trivy, sonar-scanner.
+#   5. Worker node-exporter — host CPU/memory for Prometheus.
+# With kubeadm, NodePorts ARE published on the node public IP, so the app
+# is reached at http://<worker-ip>:30080 with no port-forward at all,
+# and Prometheus on the master scrapes the worker directly.
+# The live machines are m7i-flex.large (2 CPU, 8 GB RAM) each.
+# Run it from your PC in WSL — never by hand on the EC2s.
+# Fill in both IPs in inventory.ini first (from `terraform output`).
 ---
-- name: Configure DevNov EC2 (Jenkins + Docker + Minikube)
-  hosts: devnov
+# ---------------------------------------------------------------------------
+# Play 1 — Prepare all Kubernetes nodes (master + worker)
+# ---------------------------------------------------------------------------
+- name: Prepare all Kubernetes nodes
+  hosts: k8s
   become: true
 
   vars:
-    # Low-memory settings for t3.micro (1 GB RAM). Do not raise these
-    # unless you move to a bigger instance (t3.medium = 4 GB).
-    minikube_memory_mb: 700
-    minikube_cpus: 2
-    jenkins_java_opts: "-Xms256m -Xmx512m"
-    kubectl_version: "v1.29.0"
-    minikube_version: "v1.33.1"
+    kubernetes_version: "v1.29.0"
+    pod_network_cidr: "10.244.0.0/16"
+    # Exact apt package version for Kubernetes 1.29.0 on pkgs.k8s.io.
+    k8s_apt_version: "1.29.0-1.1"
 
   tasks:
     - name: Update apt cache
@@ -36,41 +51,135 @@
           - socat
           - python3
           - python3-pip
-          - openjdk-21-jre-headless
-          - fontconfig
           - apt-transport-https
         state: present
 
-    # --- Swap: t3.micro has only 1 GB RAM, Jenkins + Minikube need more ---
-    - name: Check if swapfile exists
-      ansible.builtin.stat:
-        path: /swapfile
-      register: swapfile_stat
+    # --- Swap: kubelet REFUSES to run with swap on, so swap is OFF ---
+    # This is the opposite of the old Minikube playbook, which created
+    # a 2 GB swap file. Here there is no swap file at all: swapoff now,
+    # and delete every swap line from /etc/fstab so swap stays off
+    # after a reboot too.
+    - name: Turn swap off now (kubelet refuses to run with swap on)
+      ansible.builtin.command: swapoff -a
+      changed_when: false
 
-    - name: Create 2 GB swap file
-      ansible.builtin.command: fallocate -l 2G /swapfile
-      when: not swapfile_stat.stat.exists
-
-    - name: Secure the swap file
-      ansible.builtin.file:
-        path: /swapfile
-        mode: "0600"
-
-    - name: Make the swap file usable
-      ansible.builtin.command: mkswap /swapfile
-      when: not swapfile_stat.stat.exists
-
-    - name: Turn swap on now
-      ansible.builtin.command: swapon /swapfile
-      when: not swapfile_stat.stat.exists
-
-    - name: Keep swap after reboot
+    - name: Remove swap entries from /etc/fstab so swap stays off after reboot
       ansible.builtin.lineinfile:
         path: /etc/fstab
-        line: "/swapfile none swap sw 0 0"
+        regexp: '\s+swap\s+'
+        state: absent
+
+    # --- Kernel modules + sysctl: let bridged traffic reach iptables ---
+    # Kubernetes networking (Flannel, Services) needs the overlay and
+    # br_netfilter modules loaded, and three sysctl settings so traffic
+    # crossing the pod bridge is seen by iptables and forwarded.
+    - name: Tell the system to load overlay + br_netfilter on every boot
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/k8s.conf
+        mode: "0644"
+        content: |
+          overlay
+          br_netfilter
+
+    - name: Load the kernel modules Kubernetes needs (overlay, br_netfilter)
+      ansible.builtin.command: "modprobe {{ item }}"
+      loop:
+        - overlay
+        - br_netfilter
+      changed_when: false
+
+    - name: Write the sysctl settings Kubernetes needs
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/k8s.conf
+        mode: "0644"
+        content: |
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward = 1
+
+    - name: Apply the sysctl settings now
+      ansible.builtin.command: sysctl --system
+      changed_when: false
+
+    # --- containerd: the container runtime kubelet talks to ---
+    # NOTE: apt docker.io is NOT containerd. docker.io is only the
+    # Docker daemon/client (Jenkins builds images with it, and the
+    # node-exporter container runs in it). Kubernetes itself uses
+    # containerd directly as its runtime, so it is installed here
+    # as its own package.
+    - name: Install containerd (the container runtime kubelet talks to)
+      ansible.builtin.apt:
+        name: containerd
         state: present
 
-    # --- Docker ---
+    - name: Make sure /etc/containerd exists
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: directory
+        mode: "0755"
+
+    - name: Write containerd config (systemd cgroup driver, so it matches kubelet)
+      ansible.builtin.copy:
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+        content: |
+          # containerd config — only the line Kubernetes cares about is
+          # set here on purpose: SystemdCgroup = true. Everything else
+          # is left out, and containerd fills in its own defaults.
+          # It MUST say true: kubelet runs with the systemd cgroup
+          # driver, and if containerd used the other driver (cgroupfs)
+          # the two would disagree and kubelet would refuse to start.
+          version = 2
+
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+            SystemdCgroup = true
+      notify: Restart containerd
+
+    - name: Start and enable containerd
+      ansible.builtin.service:
+        name: containerd
+        state: started
+        enabled: true
+
+    # --- kubeadm / kubelet / kubectl 1.29.0, from the Kubernetes apt repo ---
+    - name: Make sure /etc/apt/keyrings exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download the Kubernetes release key
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/v1.29/deb/Release.key"
+        dest: /tmp/kubernetes-release.key
+        mode: "0644"
+
+    - name: Dearmor the Kubernetes release key
+      ansible.builtin.shell: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-release.key
+
+    - name: Add the Kubernetes apt repository (v1.29)
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.29/deb/ /"
+        state: present
+        filename: kubernetes
+
+    - name: Install kubeadm, kubelet and kubectl, pinned to 1.29.0
+      ansible.builtin.apt:
+        name:
+          - "kubelet={{ k8s_apt_version }}"
+          - "kubeadm={{ k8s_apt_version }}"
+          - "kubectl={{ k8s_apt_version }}"
+        state: present
+        update_cache: true
+
+    - name: Hold the Kubernetes packages so apt never upgrades them by surprise
+      ansible.builtin.shell: apt-mark hold kubelet kubeadm kubectl
+      register: k8s_hold
+      changed_when: "'already set on hold' not in k8s_hold.stdout"
+
+    # --- Docker (needed on BOTH nodes, for different reasons) ---
+    # Master: Jenkins builds Docker images with it.
+    # Worker: the node-exporter container runs in it.
     - name: Install Docker
       ansible.builtin.apt:
         name:
@@ -83,31 +192,190 @@
         state: started
         enabled: true
 
-    - name: Let ubuntu and jenkins use Docker without sudo
+    - name: Let ubuntu use Docker without sudo
       ansible.builtin.user:
-        name: "{{ item }}"
+        name: ubuntu
         groups: docker
         append: true
+      # The jenkins user does not exist yet (Jenkins is installed in
+      # Play 4) — it is added to the docker group there instead.
+
+  handlers:
+    - name: Restart containerd
+      ansible.builtin.service:
+        name: containerd
+        state: restarted
+
+# ---------------------------------------------------------------------------
+# Play 2 — Init the control plane (master only)
+# ---------------------------------------------------------------------------
+- name: Init the control plane
+  hosts: master
+  become: true
+
+  vars:
+    kubernetes_version: "v1.29.0"
+    pod_network_cidr: "10.244.0.0/16"
+
+  tasks:
+    # Guard: `creates` means this task is SKIPPED on a re-run once
+    # /etc/kubernetes/admin.conf already exists — kubeadm init only
+    # ever runs once per cluster. A re-run does not re-init.
+    - name: Init the cluster with kubeadm (only if not already initialised)
+      ansible.builtin.command: >
+        kubeadm init
+        --pod-network-cidr={{ pod_network_cidr }}
+        --kubernetes-version={{ kubernetes_version }}
+        --apiserver-advertise-address={{ ansible_default_ipv4.address }}
+      args:
+        creates: /etc/kubernetes/admin.conf
+      register: kubeadm_init
+
+    # Flannel is the pod network (it gives every pod its own IP in
+    # 10.244.0.0/16). Without a CNI like this, pods stay Pending and
+    # the nodes never become Ready. Only installed when init just ran.
+    - name: Install Flannel CNI (only when the cluster was just initialised)
+      ansible.builtin.command: kubectl apply -f https://github.com/flannel-io/flannel/releases/download/v0.26.0/kube-flannel.yml
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      when: kubeadm_init.changed
+
+    # --- kubeconfig for ubuntu ---
+    - name: Make /home/ubuntu/.kube
+      ansible.builtin.file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: Give ubuntu its own copy of the cluster admin config
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /home/ubuntu/.kube/config
+        remote_src: true
+        owner: ubuntu
+        group: ubuntu
+        mode: "0600"
+
+    # Same permission fix as before: Jenkins runs as the jenkins user,
+    # so it can only read ubuntu's kubeconfig if the two directories
+    # above it are readable/executable by everyone. The file itself
+    # stays 0600 (only ubuntu can read it) — the directories just let
+    # other users walk through to it.
+    - name: Let Jenkins walk through /home/ubuntu and /home/ubuntu/.kube
+      ansible.builtin.file:
+        path: "{{ item }}"
+        mode: "a+rx"
       loop:
-        - ubuntu
-        - jenkins
-      # jenkins user is created by the Jenkins install below;
-      # if this runs before Jenkins exists, the next run fixes it.
-      ignore_errors: true
+        - /home/ubuntu
+        - /home/ubuntu/.kube
 
-    # --- kubectl ---
-    - name: Download kubectl
-      ansible.builtin.get_url:
-        url: "https://dl.k8s.io/release/{{ kubectl_version }}/bin/linux/amd64/kubectl"
-        dest: /usr/local/bin/kubectl
-        mode: "0755"
+    # NOTE: the copy for /var/lib/jenkins/.kube/config is NOT here.
+    # The jenkins user is only created when Jenkins is installed in
+    # Play 4, so copying it here would fail on a fresh machine.
+    # It lives in Play 4, right after the Jenkins install.
 
-    # --- Minikube ---
-    - name: Download Minikube
-      ansible.builtin.get_url:
-        url: "https://storage.googleapis.com/minikube/releases/{{ minikube_version }}/minikube-linux-amd64"
-        dest: /usr/local/bin/minikube
-        mode: "0755"
+    # --- Join token for the worker ---
+    # This runs on EVERY run (not only when init changed), so a re-run
+    # always makes a fresh token. NOTE: a join token expires after
+    # 24 hours. If Play 3 (join the worker) runs a day later than
+    # this play, re-run this play first so the token is fresh.
+    - name: Make a fresh join command for the worker
+      ansible.builtin.shell: kubeadm token create --print-join-command
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: join_command
+      changed_when: false
+
+    - name: Share the join command with the worker play
+      ansible.builtin.set_fact:
+        k8s_join_command: "{{ join_command.stdout }}"
+        cacheable: true
+
+    - name: Print the join command (for your notes / screenshots)
+      ansible.builtin.debug:
+        var: join_command.stdout
+
+# ---------------------------------------------------------------------------
+# Play 3 — Join the worker (worker only)
+# ---------------------------------------------------------------------------
+- name: Join the worker
+  hosts: worker
+  become: true
+
+  tasks:
+    # Guard, in plain words: kubeadm writes /etc/kubernetes/kubelet.conf
+    # on a node the FIRST time it joins a cluster. If that file is
+    # already there, this node already joined — so skip the join and
+    # do nothing. Without this guard, a re-run would fail because
+    # kubeadm refuses to join a node twice.
+    - name: Check if this node already joined the cluster
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Join the worker to the cluster (only if not already joined)
+      ansible.builtin.shell: "{{ hostvars[groups['master'][0]]['k8s_join_command'] }}"
+      when: not kubelet_conf.stat.exists
+      register: worker_join
+
+    - name: Print the join result
+      ansible.builtin.debug:
+        var: worker_join.stdout_lines
+      when: not kubelet_conf.stat.exists
+
+    # Wait on the MASTER (delegate_to) until `kubectl get nodes` shows
+    # BOTH nodes Ready — that proves the worker really joined and its
+    # kubelet is healthy. Up to 30 tries x 10 seconds = 5 minutes.
+    # We count Ready nodes instead of matching a name, because the
+    # Kubernetes node name is the EC2 hostname (ip-172-31-...), not
+    # the inventory IP.
+    - name: Wait until both nodes show Ready (checked on the master)
+      ansible.builtin.shell: |
+        for i in $(seq 1 30); do
+          nodes=$(kubectl get nodes --no-headers 2>/dev/null || true)
+          total=$(echo "$nodes" | grep -c . || true)
+          ready=$(echo "$nodes" | grep -c " Ready " || true)
+          if [ "$total" -eq 2 ] && [ "$ready" -eq 2 ]; then
+            echo "Both nodes Ready"
+            kubectl get nodes
+            exit 0
+          fi
+          sleep 10
+        done
+        echo "Worker did not become Ready in 5 minutes"
+        kubectl get nodes || true
+        exit 1
+      args:
+        executable: /bin/bash
+      environment:
+        KUBECONFIG: /home/ubuntu/.kube/config
+      delegate_to: "{{ groups['master'][0] }}"
+      register: worker_ready
+      changed_when: false
+
+    - name: Print the node readiness check
+      ansible.builtin.debug:
+        var: worker_ready.stdout_lines
+
+# ---------------------------------------------------------------------------
+# Play 4 — Master-only tools (Jenkins, Chrome/Selenium, Trivy, sonar-scanner)
+# ---------------------------------------------------------------------------
+- name: Master-only tools
+  hosts: master
+  become: true
+
+  vars:
+    jenkins_java_opts: "-Xms512m -Xmx1024m"
+    trivy_version: "0.77.0"
+    sonar_scanner_version: "6.2.1.4610"
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
 
     # --- Jenkins ---
     # Fix 2026-12-11 (v2): Jenkins rotated its Linux signing key in
@@ -115,6 +383,13 @@
     # matches the repo signature — that is the NO_PUBKEY
     # 7198F4B714ABFC68 error. The current key is jenkins.io-2026.key.
     # Also: new Jenkins needs Java 21 or 25, not Java 17.
+    - name: Install Java 21 (Jenkins needs Java 21 or newer, not 17)
+      ansible.builtin.apt:
+        name:
+          - openjdk-21-jre-headless
+          - fontconfig
+        state: present
+
     - name: Remove old Jenkins key files if they exist
       ansible.builtin.file:
         path: "{{ item }}"
@@ -147,7 +422,7 @@
     - name: Make Java 21 the default Java (new Jenkins refuses Java 17)
       ansible.builtin.shell: update-alternatives --set java /usr/lib/jvm/java-21-openjdk-amd64/bin/java
 
-    - name: Limit Jenkins memory for t3.micro
+    - name: Limit Jenkins memory for m7i-flex.large (8 GB RAM)
       ansible.builtin.lineinfile:
         path: /etc/default/jenkins
         regexp: "^JAVA_OPTS="
@@ -168,6 +443,29 @@
         append: true
       notify: Restart Jenkins
 
+    # --- kubeconfig for Jenkins (belongs here, not in the init play) ---
+    # The Jenkinsfile runs kubectl with KUBECONFIG=/var/lib/jenkins/.kube/config,
+    # so Jenkins needs its own copy of the admin config. This copy could
+    # not be made in Play 2 (init): the jenkins user is only created by
+    # the Jenkins install above, so on a fresh machine Play 2 runs
+    # before that user exists.
+    - name: Make /var/lib/jenkins/.kube
+      ansible.builtin.file:
+        path: /var/lib/jenkins/.kube
+        state: directory
+        owner: jenkins
+        group: jenkins
+        mode: "0755"
+
+    - name: Give Jenkins its own copy of the cluster admin config
+      ansible.builtin.copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /var/lib/jenkins/.kube/config
+        remote_src: true
+        owner: jenkins
+        group: jenkins
+        mode: "0600"
+
     # --- Chrome + Selenium (for the Selenium tests Jenkins will run) ---
     - name: Download Google Chrome
       ansible.builtin.get_url:
@@ -185,8 +483,8 @@
         name: selenium
         executable: pip3
 
-    # --- DevNov code on the EC2 ---
-    - name: Clone DevNov repo on the EC2
+    # --- DevNov code on the master ---
+    - name: Clone DevNov repo on the master
       ansible.builtin.git:
         repo: https://github.com/Junaidcodecrafter/devNov-Event.git
         dest: /home/ubuntu/devNov-Event
@@ -194,36 +492,79 @@
         update: true
       become: false
 
-    # --- Minikube: install is done above, now start it (low memory) ---
-    # This is the slow step (a few minutes). It runs as ubuntu, using
-    # the docker group, so Docker works without sudo.
-    - name: Start Minikube with Docker driver (low memory for t3.micro)
-      ansible.builtin.shell: |
-        sg docker -c "minikube start --driver=docker --cpus={{ minikube_cpus }} --memory={{ minikube_memory_mb }} --disk-size=10g --force"
-      args:
-        executable: /bin/bash
-      become: false
-      environment:
-        HOME: /home/ubuntu
-      register: minikube_start
-      changed_when: "'Done! kubectl is now configured' in minikube_start.stdout or 'Done!' in minikube_start.stdout"
-      failed_when: minikube_start.rc != 0 and 'already exists' not in minikube_start.stdout and 'already exists' not in minikube_start.stderr
+    # --- Trivy (security scan tool Jenkins needs) ---
+    # Before this fix, Trivy was installed by hand with a curl pipe.
+    # Now Ansible installs it — but only if it is missing, so a
+    # re-run of this playbook does not download it again.
+    - name: Check if Trivy is already installed
+      ansible.builtin.shell: trivy --version
+      register: trivy_check
+      failed_when: false
+      changed_when: false
+
+    - name: Install Trivy 0.77.0 (only if missing)
+      ansible.builtin.shell: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v{{ trivy_version }}
+      when: trivy_check.rc != 0
+
+    - name: Show Trivy version (should be 0.77.0, as verified 2026-12-11)
+      ansible.builtin.shell: trivy --version
+      register: trivy_version_out
+      changed_when: false
+
+    - name: Print the Trivy version
+      ansible.builtin.debug:
+        var: trivy_version_out.stdout_lines
+
+    # --- sonar-scanner (SonarCloud scan tool Jenkins needs) ---
+    # Before this fix, it was downloaded, unzipped and symlinked
+    # by hand. Now Ansible does it — only if it is missing.
+    - name: Check if sonar-scanner is already installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/sonar-scanner
+      register: sonar_scanner_stat
+
+    - name: Download sonar-scanner
+      ansible.builtin.get_url:
+        url: "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-{{ sonar_scanner_version }}-linux-x64.zip"
+        dest: /tmp/sonar-scanner.zip
+        mode: "0644"
+      when: not sonar_scanner_stat.stat.exists
+
+    - name: Unzip sonar-scanner to /opt
+      ansible.builtin.unarchive:
+        src: /tmp/sonar-scanner.zip
+        dest: /opt
+        remote_src: true
+        creates: "/opt/sonar-scanner-{{ sonar_scanner_version }}-linux-x64/bin/sonar-scanner"
+      when: not sonar_scanner_stat.stat.exists
+
+    - name: Link sonar-scanner into /usr/local/bin
+      ansible.builtin.file:
+        src: "/opt/sonar-scanner-{{ sonar_scanner_version }}-linux-x64/bin/sonar-scanner"
+        dest: /usr/local/bin/sonar-scanner
+        state: link
+      when: not sonar_scanner_stat.stat.exists
 
     # --- Checks: prove everything is up ---
+    # NOTE: no Minikube checks and no port-forward services any more.
+    # With kubeadm the NodePorts are published on the node public IPs,
+    # so there is nothing to forward.
     - name: Check Jenkins is listening on 8080
       ansible.builtin.wait_for:
         port: 8080
         delay: 5
         timeout: 120
 
-    - name: Show versions (for your report / screenshots)
+    - name: Show versions and cluster state (for your report / screenshots)
       ansible.builtin.shell: |
         echo "--- docker ---"; docker --version
         echo "--- kubectl ---"; kubectl version --client
-        echo "--- minikube ---"; minikube version
-        echo "--- minikube status ---"; minikube status || true
+        echo "--- kubeadm ---"; kubeadm version
+        echo "--- nodes ---"; kubectl get nodes
         echo "--- memory ---"; free -h
         echo "--- jenkins ---"; systemctl is-active jenkins
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
       register: versions
       changed_when: false
 
@@ -236,3 +577,30 @@
       ansible.builtin.service:
         name: jenkins
         state: restarted
+
+# ---------------------------------------------------------------------------
+# Play 5 — Worker node-exporter (worker only)
+# ---------------------------------------------------------------------------
+- name: Worker node-exporter
+  hosts: worker
+  become: true
+
+  tasks:
+    # --- node-exporter: host CPU/memory for the monitoring stack ---
+    # Prometheus on the master scrapes this container on port 9100.
+    # Without it, Grafana cannot show the worker's CPU and memory.
+    # (Docker was already installed on the worker in Play 1.)
+    - name: Run node-exporter container (only if not already running)
+      ansible.builtin.shell: |
+        if ! docker ps --format '{{ "{{" }}.Names{{ "}}" }}' | grep -qx node-exporter; then
+          docker rm -f node-exporter 2>/dev/null || true
+          docker run -d --name node-exporter --restart unless-stopped -p 9100:9100 prom/node-exporter
+        fi
+      register: node_exporter_run
+      changed_when: "'node-exporter' in node_exporter_run.stdout"
+
+    - name: Check node-exporter is listening on 9100
+      ansible.builtin.wait_for:
+        port: 9100
+        delay: 2
+        timeout: 60
