@@ -192,7 +192,13 @@ def main():
                 (By.XPATH, f"//h3[normalize-space()='{EVENT_TITLE}']")
             )
         )
-        assert "Street Play Showdown" not in driver.page_source
+        # The non-tech cards fade out via AnimatePresence before
+        # leaving the DOM, and that animation runs slowly in headless
+        # Chrome - so wait for Street Play to actually leave, instead
+        # of asserting the instant the filter button turns on.
+        wait.until(
+            lambda d: "Street Play Showdown" not in d.page_source
+        )
         print("  OK: Tech filter shows the Hackathon, hides non-tech",
               flush=True)
         click(driver, wait, "//button[normalize-space()='All events']")
