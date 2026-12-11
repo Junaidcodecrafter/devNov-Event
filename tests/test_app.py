@@ -235,7 +235,19 @@ def main():
 
         # 7. Log out, then log back in ----------------------------------
         step(driver, wait, "Log out and log back in with the same account")
-        click(driver, wait, "//button[normalize-space()='Log out']")
+        # Same stuck-animation problem as sign-up, in reverse: after
+        # Log out, AnimatePresence has to fade Home out before Auth
+        # mounts, and that exit never finishes in headless Chrome.
+        # Click with JS, wait for the token to be removed (that proves
+        # logout ran), then reload so Auth mounts directly.
+        logout_btn = wait.until(EC.element_to_be_clickable(
+            (By.XPATH, "//button[normalize-space()='Log out']")))
+        driver.execute_script("arguments[0].click()", logout_btn)
+        wait.until(
+            lambda d: not d.execute_script(
+                "return localStorage.getItem('dn_token')")
+        )
+        driver.refresh()
         wait.until(
             EC.visibility_of_element_located(
                 (By.XPATH, "//button[normalize-space()='Log in']")
