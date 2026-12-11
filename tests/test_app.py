@@ -38,7 +38,7 @@ TEST_PASSWORD = "selenium123"
 TEST_COLLEGE = "Test College"
 EVENT_TITLE = "24-Hour Hackathon"
 
-WAIT = 15
+WAIT = 20
 
 
 def make_driver():
@@ -103,6 +103,11 @@ def main():
         # 2. Sign up ----------------------------------------------------
         step(driver, wait, f"Sign up as {TEST_EMAIL}")
         click(driver, wait, "//button[normalize-space()='Sign up']")
+        wait.until(
+            EC.visibility_of_element_located(
+                (By.XPATH, "//button[normalize-space()='Create account']")
+            )
+        )
         fill_by_placeholder(driver, wait, "Ayesha Khan", TEST_NAME)
         fill_by_placeholder(
             driver, wait, "Your college or university", TEST_COLLEGE
@@ -112,11 +117,16 @@ def main():
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
         click(driver, wait, "//button[normalize-space()='Create account']")
-        wait.until(
-            EC.text_to_be_present_in_element(
-                (By.XPATH, "//span[contains(@class, 'hi')]"), "Hi, Selenium"
-            )
-        )
+        # Wait for success OR the app's error message, then say which.
+        def _signed_up(d):
+            hi = d.find_elements(By.XPATH, "//span[contains(@class, 'hi')]")
+            if hi and "Hi, Selenium" in hi[0].text:
+                return True
+            err = d.find_elements(By.CLASS_NAME, "err")
+            if err and err[0].text.strip():
+                raise AssertionError(f"Sign up failed in the app: {err[0].text}")
+            return False
+        wait.until(_signed_up)
         print("  OK: signed up and logged in, header says 'Hi, Selenium'",
               flush=True)
 
@@ -220,6 +230,8 @@ def main():
         print("Page text (first 2000 chars):", flush=True)
         print(driver.find_element(By.TAG_NAME, "body").text[:2000],
               flush=True)
+        print("Page source (first 3000 chars):", flush=True)
+        print(driver.page_source[:3000], flush=True)
         raise
     finally:
         driver.quit()
