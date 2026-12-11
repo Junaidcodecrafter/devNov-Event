@@ -21,6 +21,19 @@ pipeline {
             }
         }
 
+        stage('Trivy Security Scan') {
+            steps {
+                sh '''
+                    set -eu
+                    # Filesystem scan: app dependencies + Dockerfiles.
+                    # No Docker needed, so it works with Minikube images.
+                    trivy fs --severity HIGH,CRITICAL --exit-code 0 ./server ./client
+                    # Misconfig scan: Terraform + Kubernetes manifests.
+                    trivy config --severity HIGH,CRITICAL --exit-code 0 ./terraform ./kubernetes
+                '''
+            }
+        }
+
         stage('Deploy to Kubernetes') {
             steps {
                 sh '''
