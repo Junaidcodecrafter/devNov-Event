@@ -48,6 +48,12 @@ def make_driver():
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--window-size=1280,900")
+    # Headless Chrome can throttle rAF/background tabs, which leaves
+    # framer-motion stuck mid-animation (outer wrapper at opacity 0).
+    options.add_argument("--disable-background-timer-throttling")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--force-prefers-reduced-motion")
     return webdriver.Chrome(options=options)
 
 
@@ -115,11 +121,14 @@ def main():
             driver, wait, "Your college or university", TEST_COLLEGE
         )
         fill_by_placeholder(driver, wait, "you@college.edu", TEST_EMAIL)
-        pwd = fill_by_placeholder(
+        fill_by_placeholder(
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
-        # Submit with Enter, not a click on the animated button.
-        pwd.send_keys(Keys.RETURN)
+        # Submit with JS: click and Enter both failed to fire the
+        # form's onSubmit in headless Chrome. requestSubmit() calls
+        # the React onSubmit handler (with HTML validation) directly.
+        form = driver.find_element(By.CSS_SELECTOR, "form.auth-card")
+        driver.execute_script("arguments[0].requestSubmit()", form)
         # Wait for success OR the app's error message, then say which.
         def _signed_up(d):
             hi = d.find_elements(By.XPATH, "//span[contains(@class, 'hi')]")
@@ -130,8 +139,10 @@ def main():
                 raise AssertionError(f"Sign up failed in the app: {err[0].text}")
             return False
         wait.until(_signed_up)
-        print("  OK: signed up and logged in, header says 'Hi, Selenium'",
-              flush=True)
+        token = driver.execute_script(
+            "return localStorage.getItem('dn_token')")
+        print(f"  OK: signed up and logged in, header says 'Hi, Selenium'"
+              f" (token stored: {bool(token)})", flush=True)
 
         # 3. Events load ------------------------------------------------
         step(driver, wait, "Check the 8 seeded events load")
@@ -210,11 +221,11 @@ def main():
             )
         )
         fill_by_placeholder(driver, wait, "you@college.edu", TEST_EMAIL)
-        pwd = fill_by_placeholder(
+        fill_by_placeholder(
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
-        # Submit with Enter, not a click on the animated button.
-        pwd.send_keys(Keys.RETURN)
+        form = driver.find_element(By.CSS_SELECTOR, "form.auth-card")
+        driver.execute_script("arguments[0].requestSubmit()", form)
         wait.until(
             EC.text_to_be_present_in_element(
                 (By.XPATH, "//span[contains(@class, 'hi')]"), "Hi, Selenium"
