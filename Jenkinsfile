@@ -64,7 +64,19 @@ pipeline {
                       echo "Waiting for $APP_URL (attempt $i/30)..."
                       sleep 2
                     done
-                    curl -s -o /dev/null -w "HTTP %{http_code} for $APP_URL\\n" "$APP_URL"
+                    # Final check, retried: the app answered the wait
+                    # loop a moment ago, but a single curl can still hit
+                    # a pod/endpoint switch (HTTP 000, exit 7) and, under
+                    # set -eu, kill the stage before Selenium ever runs.
+                    # Retry a few times and never abort on this check
+                    # alone - if the app is really down, Selenium will
+                    # say so with a proper error.
+                    for i in 1 2 3 4 5; do
+                      code=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL" || echo "000")
+                      echo "HTTP $code for $APP_URL (check $i/5)"
+                      if [ "$code" = "200" ]; then break; fi
+                      sleep 2
+                    done
                     python3 tests/test_app.py
                 '''
             }
