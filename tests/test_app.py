@@ -25,6 +25,7 @@ import uuid
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -68,6 +69,7 @@ def fill_by_placeholder(driver, wait, placeholder, value):
     )
     el.clear()
     el.send_keys(value)
+    return el
 
 
 def event_card(driver, wait):
@@ -113,10 +115,11 @@ def main():
             driver, wait, "Your college or university", TEST_COLLEGE
         )
         fill_by_placeholder(driver, wait, "you@college.edu", TEST_EMAIL)
-        fill_by_placeholder(
+        pwd = fill_by_placeholder(
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
-        click(driver, wait, "//button[normalize-space()='Create account']")
+        # Submit with Enter, not a click on the animated button.
+        pwd.send_keys(Keys.RETURN)
         # Wait for success OR the app's error message, then say which.
         def _signed_up(d):
             hi = d.find_elements(By.XPATH, "//span[contains(@class, 'hi')]")
@@ -207,12 +210,11 @@ def main():
             )
         )
         fill_by_placeholder(driver, wait, "you@college.edu", TEST_EMAIL)
-        fill_by_placeholder(
+        pwd = fill_by_placeholder(
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
-        # Submit button, not the "Log in" segment toggle above it.
-        click(driver, wait,
-              "//button[contains(@class, 'primary') and normalize-space()='Log in']")
+        # Submit with Enter, not a click on the animated button.
+        pwd.send_keys(Keys.RETURN)
         wait.until(
             EC.text_to_be_present_in_element(
                 (By.XPATH, "//span[contains(@class, 'hi')]"), "Hi, Selenium"
