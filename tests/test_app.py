@@ -89,9 +89,12 @@ def main():
         # 1. Page loads -------------------------------------------------
         step(driver, wait, f"Load {APP_URL}")
         driver.get(APP_URL)
+        # NOTE: the <h1> text is split: "Where " + rotating word + <br/>
+        # + "share a stage." — contains(text(), ...) only checks the
+        # FIRST text node, so use contains(., ...) for the whole text.
         wait.until(
             EC.visibility_of_element_located(
-                (By.XPATH, "//*[contains(text(), 'share a stage')]")
+                (By.XPATH, "//h1[contains(., 'share a stage')]")
             )
         )
         assert "DevNov" in driver.page_source
@@ -197,7 +200,9 @@ def main():
         fill_by_placeholder(
             driver, wait, "At least 6 characters", TEST_PASSWORD
         )
-        click(driver, wait, "//button[normalize-space()='Log in']")
+        # Submit button, not the "Log in" segment toggle above it.
+        click(driver, wait,
+              "//button[contains(@class, 'primary') and normalize-space()='Log in']")
         wait.until(
             EC.text_to_be_present_in_element(
                 (By.XPATH, "//span[contains(@class, 'hi')]"), "Hi, Selenium"
