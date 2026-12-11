@@ -1,11 +1,9 @@
 pipeline {
     agent any
-
     environment {
         PATH = "/usr/local/bin:/usr/bin:/bin:${env.PATH}"
         MINIKUBE_HOME = "/home/ubuntu"
     }
-
     stages {
         stage('Checkout Code') {
             steps {
@@ -28,7 +26,6 @@ pipeline {
                 sh '''
                     set -eu
                     export KUBECONFIG=/var/lib/jenkins/.kube/config
-
                     kubectl apply -f kubernetes/devnov.yaml
                     kubectl rollout restart deployment/devnov-api
                     kubectl rollout restart deployment/devnov-frontend
@@ -42,13 +39,20 @@ pipeline {
             steps {
                 sh '''
                     set -eu
-                    export APP_URL=$(minikube service devnov-frontend --url)
+                    export KUBECONFIG=/var/lib/jenkins/.kube/config
+                    # minikube service --url fails when run as the jenkins
+                    # user (its kubeconfig/context lives under /home/ubuntu),
+                    # so fall back to the published NodePort URL, which is
+                    # the real app URL anyway: http://16.171.151.57:30080
+                    APP_URL=$(minikube service devnov-frontend --url 2>/dev/null || echo "http://16.171.151.57:30080")
+                    echo "Testing $APP_URL"
+                    export APP_URL
+                    curl -s -o /dev/null -w "HTTP %{http_code} for $APP_URL\\n" "$APP_URL"
                     python3 tests/test_app.py
                 '''
             }
         }
     }
-
     post {
         always {
             cleanWs()
