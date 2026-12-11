@@ -73,3 +73,4 @@ git add -A
 git commit --amend --reset-author -m "Add DevNov app and deployment pipeline" -m "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
 git push -u origin main
 ```
+Webhook test — automatic Jenkins build.
